@@ -82,62 +82,149 @@ class XCFrameworkBuilder:
             print(f"Error: Command not found: {cmd[0]}")
             sys.exit(1)
 
-    def detect_system_environment(self):
-        """Detect system environment (Xcode, SDKs, toolchain, pkg-config)."""
-        print("Detecting system environment...")
+    # --- Improved environment detection helpers -------------------------------------------------
+    def _xcrun(self, args: List[str], *, capture_output: bool = True) -> Optional[str]:
+        """Run xcrun with given arguments and return stdout or None on failure.
 
-        # Detect Xcode installation
+        We intentionally swallow failures so we can gracefully fallback to legacy logic.
+        """
         try:
+            result = subprocess.run(["xcrun"] + args, capture_output=capture_output, text=True, check=True)
+            return result.stdout.strip() if capture_output else ""
+        except Exception:
+            return None
+
+    def find_tool(self, tool_name: str, *, sdk: Optional[str] = None) -> Optional[str]:
+        """Locate a developer tool via xcrun --find. If sdk provided, pass --sdk.
+
+        Returns absolute path or None.
+        """
+        args = ["--find", tool_name]
+        if sdk:
+            args.insert(0, "--sdk")
+            args.insert(1, sdk)
+        path = self._xcrun(args)
+        if path and os.path.exists(path):
+            return path
+        return shutil.which(tool_name)
+
+    def get_sdk_path(self, sdk_name: str) -> Optional[str]:
+        """Return SDK path using xcrun --sdk <name> --show-sdk-path, or None."""
+        return self._xcrun(["--sdk", sdk_name, "--show-sdk-path"])
+
+    def get_sdk_version(self, sdk_name: str) -> Optional[str]:
+        """Return SDK version using xcrun --show-sdk-version, or None."""
+        return self._xcrun(["--sdk", sdk_name, "--show-sdk-version"])
+
+    def detect_system_environment(self):
+        """Detect system environment (Xcode, SDKs, toolchain, pkg-config) with improved robustness.
+
+        Enhancements:
+          • Uses xcrun for SDK and tool lookup (avoids hard-coded paths)
+          • Supports DEVELOPER_DIR override automatically (handled by xcrun)
+          • Falls back to legacy directory probing only if xcrun fails
+          • More flexible pkg-config / pkgconf detection (respects $PKG_CONFIG if set)
+        """
+        print("Detecting system environment (improved)...")
+
+        # --- Xcode developer directory ---------------------------------------------------------
+        # Prefer xcrun --show-sdk-platform-path (or plain xcode-select) to establish developer dir
+        dev_dir = None
+        try:
+            # xcode-select -p is still the canonical way
             result = self.run_command(["xcode-select", "-p"], capture_output=True)
-            self.xcode_path = result.stdout.strip()
-            print(f"  ✓ Xcode path: {self.xcode_path}")
-        except:
-            print("Error: Xcode Command Line Tools not found. Please install:")
-            print("  xcode-select --install")
-            sys.exit(1)
+            dev_dir = result.stdout.strip()
+        except Exception:
+            pass
 
-        # Detect iOS SDK
-        ios_sdk_path = Path(self.xcode_path) / "Platforms/iPhoneOS.platform/Developer/SDKs"
-        ios_sdks = list(ios_sdk_path.glob("iPhoneOS*.sdk"))
-        if not ios_sdks:
-            print(f"Error: iOS SDK not found in {ios_sdk_path}")
+        if not dev_dir:
+            print("Error: Unable to determine Xcode developer directory (xcode-select failed).")
+            print("  Install Command Line Tools: xcode-select --install")
             sys.exit(1)
-        self.ios_sdk = str(sorted(ios_sdks)[-1])  # Get latest version
-        print(f"  ✓ iOS SDK: {self.ios_sdk}")
+        self.xcode_path = dev_dir
+        print(f"  ✓ Developer directory: {self.xcode_path}")
 
-        # Detect iOS Simulator SDK
-        ios_sim_sdk_path = Path(self.xcode_path) / "Platforms/iPhoneSimulator.platform/Developer/SDKs"
-        ios_sim_sdks = list(ios_sim_sdk_path.glob("iPhoneSimulator*.sdk"))
-        if not ios_sim_sdks:
-            print(f"Error: iOS Simulator SDK not found in {ios_sim_sdk_path}")
+        # --- SDK paths (device + simulator) ----------------------------------------------------
+        ios_sdk_path = self.get_sdk_path("iphoneos")
+        sim_sdk_path = self.get_sdk_path("iphonesimulator")
+        ios_sdk_version = self.get_sdk_version("iphoneos") or "?"
+        sim_sdk_version = self.get_sdk_version("iphonesimulator") or "?"
+
+        if ios_sdk_path:
+            self.ios_sdk = ios_sdk_path
+            print(f"  ✓ iOS SDK: {self.ios_sdk} (version {ios_sdk_version})")
+        else:
+            # Fallback to legacy globbing
+            legacy_ios_dir = Path(self.xcode_path) / "Platforms/iPhoneOS.platform/Developer/SDKs"
+            sdk_candidates = sorted(legacy_ios_dir.glob("iPhoneOS*.sdk"))
+            if not sdk_candidates:
+                print("Error: Unable to locate iPhoneOS SDK via xcrun or filesystem fallback.")
+                sys.exit(1)
+            self.ios_sdk = str(sdk_candidates[-1])
+            print(f"  ⚠️  Used fallback iOS SDK path: {self.ios_sdk}")
+
+        if sim_sdk_path:
+            self.ios_sim_sdk = sim_sdk_path
+            print(f"  ✓ iOS Simulator SDK: {self.ios_sim_sdk} (version {sim_sdk_version})")
+        else:
+            legacy_sim_dir = Path(self.xcode_path) / "Platforms/iPhoneSimulator.platform/Developer/SDKs"
+            sdk_candidates = sorted(legacy_sim_dir.glob("iPhoneSimulator*.sdk"))
+            if not sdk_candidates:
+                print("Error: Unable to locate iPhoneSimulator SDK via xcrun or filesystem fallback.")
+                sys.exit(1)
+            self.ios_sim_sdk = str(sdk_candidates[-1])
+            print(f"  ⚠️  Used fallback iOS Simulator SDK path: {self.ios_sim_sdk}")
+
+        # --- Toolchain / compiler binaries -----------------------------------------------------
+        # Locate clang via xcrun (device SDK) then derive bin directory
+        clang_path = self.find_tool("clang", sdk="iphoneos") or self.find_tool("clang")
+        if not clang_path:
+            print("Error: Could not locate clang via xcrun. Ensure Xcode Command Line Tools are installed.")
             sys.exit(1)
-        self.ios_sim_sdk = str(sorted(ios_sim_sdks)[-1])  # Get latest version
-        print(f"  ✓ iOS Simulator SDK: {self.ios_sim_sdk}")
+        self.toolchain_path = str(Path(clang_path).parent)
+        print(f"  ✓ Toolchain bin directory: {self.toolchain_path}")
 
-        # Detect toolchain
-        self.toolchain_path = str(Path(self.xcode_path) / "Toolchains/XcodeDefault.xctoolchain/usr/bin")
-        if not Path(self.toolchain_path).exists():
-            print(f"Error: Xcode toolchain not found at {self.toolchain_path}")
-            sys.exit(1)
-        print(f"  ✓ Toolchain path: {self.toolchain_path}")
+        # Optional: show clang version for transparency
+        try:
+            clang_ver = subprocess.run([clang_path, "--version"], capture_output=True, text=True, check=True).stdout.splitlines()[0]
+            print(f"    ↳ {clang_ver}")
+        except Exception:
+            pass
 
-        # Detect pkg-config
-        pkg_config_paths = [
+        # --- pkg-config / pkgconf --------------------------------------------------------------
+        # Respect explicit environment override first
+        env_pkg = os.environ.get("PKG_CONFIG")
+        candidates = []
+        if env_pkg:
+            candidates.append(env_pkg)
+        # Common names searched in PATH
+        for name in ("pkg-config", "pkgconf"):
+            found = shutil.which(name)
+            if found:
+                candidates.append(found)
+        # Legacy fixed locations (retain original behaviour as fallback)
+        candidates.extend([
             "/opt/homebrew/bin/pkgconf",
             "/usr/local/bin/pkgconf",
             "/opt/homebrew/bin/pkg-config",
             "/usr/local/bin/pkg-config"
-        ]
-        for path in pkg_config_paths:
-            if os.path.exists(path):
-                self.pkg_config_path = path
+        ])
+
+        for cand in candidates:
+            if cand and os.path.exists(cand):
+                self.pkg_config_path = cand
                 break
 
         if not self.pkg_config_path:
-            print("Error: pkg-config not found. Please install:")
-            print("  brew install pkgconf")
+            print("Error: pkg-config (or pkgconf) not found. Install with: brew install pkgconf")
             sys.exit(1)
-        print(f"  ✓ pkg-config: {self.pkg_config_path}")
+
+        # Show version (some builds embed git hash; ignore failures)
+        try:
+            pc_ver = subprocess.run([self.pkg_config_path, "--version"], capture_output=True, text=True, check=True).stdout.strip()
+            print(f"  ✓ pkg-config: {self.pkg_config_path} (version {pc_ver})")
+        except Exception:
+            print(f"  ✓ pkg-config: {self.pkg_config_path}")
 
     def validate_mpv_source_dir(self, source_dir: Path) -> bool:
         """Validate mpv source directory."""
@@ -437,49 +524,68 @@ pkg-config = '{self.pkg_config_path}'
         info_plist_path = framework_dir / "Info.plist"
         executable_name = framework_lib_name  # Use framework-compatible name 'libmpv'
         info_plist_content = f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleDevelopmentRegion</key>
-    <string>en</string>
-    <key>CFBundleExecutable</key>
-    <string>{executable_name}</string>
-    <key>CFBundleIdentifier</key>
-    <string>io.mpv.libmpv</string>
-    <key>CFBundleInfoDictionaryVersion</key>
-    <string>6.0</string>
-    <key>CFBundleName</key>
-    <string>libmpv</string>
-    <key>CFBundlePackageType</key>
-    <string>FMWK</string>
-    <key>CFBundleShortVersionString</key>
-    <string>2.5.0</string>
-    <key>CFBundleVersion</key>
-    <string>1</string>
-    <key>CFBundleSignature</key>
-    <string>????</string>
-    <key>MinimumOSVersion</key>
-    <string>{self.min_ios_version}</string>
-    <key>CFBundleSupportedPlatforms</key>
-    <array>
-        <string>iPhoneOS</string>
-        <string>iPhoneSimulator</string>
-    </array>
-</dict>
-</plist>
-"""
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+        <key>CFBundleDevelopmentRegion</key>
+        <string>en</string>
+        <key>CFBundleExecutable</key>
+        <string>{executable_name}</string>
+        <key>CFBundleIdentifier</key>
+        <string>io.mpv.libmpv</string>
+        <key>CFBundleInfoDictionaryVersion</key>
+        <string>6.0</string>
+        <key>CFBundleName</key>
+        <string>libmpv</string>
+        <key>CFBundlePackageType</key>
+        <string>FMWK</string>
+        <key>CFBundleShortVersionString</key>
+        <string>2.5.0</string>
+        <key>CFBundleVersion</key>
+        <string>1</string>
+        <key>CFBundleSignature</key>
+        <string>????</string>
+        <key>MinimumOSVersion</key>
+        <string>{self.min_ios_version}</string>
+        <key>CFBundleSupportedPlatforms</key>
+        <array>
+            <string>iPhoneOS</string>
+            <string>iPhoneSimulator</string>
+        </array>
+    </dict>
+    </plist>
+    """
         with open(info_plist_path, 'w') as f:
             f.write(info_plist_content)
         return framework_dir
 
+
+    #  在 @rpath/xxx 这种 install_name 里，xxx 是你的动态库（dylib）在 App/Framework 包内的相对路径和文件名。
+    #
+    # 常见写法有：
+    #
+    # @rpath/libmpv.2.dylib
+    # 适用于直接嵌入到 App/Framework 的 Frameworks 目录下的 dylib。
+    #
+    # @rpath/libmpv.framework/libmpv
+    # 适用于以 framework 形式分发时，libmpv 在 framework 包内的主二进制。
+    #
+    # @rpath/子目录/xxx.dylib
+    # 如果你把 dylib 放在 Frameworks/或其他自定义子目录下，xxx 就是相应的路径和文件名。
+    #
+    # rpath 是“运行时搜索路径”，由 Xcode 或你自己在 App/Framework 的 build settings 里设置（如 @executable_path/Frameworks），系统会在这些路径下查找 xxx。
+    #
+    # 总结：
+    # xxx 就是你希望最终被加载的 dylib 的相对路径和文件名，要和你实际分发/嵌入的目录结构一致。
     def fix_install_name(self, lib_path: Path, new_id: str):
         """Fix the install_name (dynamic library ID) for a dylib."""
         if self.library_type != 'shared':
             return
         try:
-            current_id = subprocess.run(["otool", "-D", str(lib_path)], capture_output=True, text=True,
-                                        check=True).stdout.splitlines()
-            # First line is the path echoed, second (if present) is the id
+            otool_out = subprocess.run(["otool", "-D", str(lib_path)], capture_output=True, text=True,
+                                       check=True).stdout
+            current_id = otool_out.splitlines()
+            # First line is the path echoed, second (if present) is id
             if len(current_id) > 1 and current_id[1].strip() == new_id:
                 print(f"  ✓ install_name already set: {new_id}")
             else:
