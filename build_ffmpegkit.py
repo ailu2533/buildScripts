@@ -54,9 +54,11 @@ BASEDIR = SCRIPT_DIR.parent
 class FFmpegKitBuilder:
     """Main class for building FFmpegKit XCFramework."""
 
-    def __init__(self):
+    def __init__(self, source_root: Optional[Path] = None):
         self.temp_files: List[str] = []
-        self.script_dir = SCRIPT_DIR
+        # Source root (directory containing src/). If not provided, default to script directory.
+        self.source_root: Path = source_root if source_root else SCRIPT_DIR
+        self.script_dir = SCRIPT_DIR  # Keep original script dir if ever needed separately
 
         # Configuration
         self.xcframework_output_dir = "dist"
@@ -214,27 +216,41 @@ class FFmpegKitBuilder:
     def set_default_pkg_config_paths(self):
         """Set default pkg-config paths if not specified."""
         if not self.pkg_config_path_ios:
-            # Try to find FFmpeg prebuilt libraries
-            possible_paths = [
-                "/Users/ai/Documents/ffmpeg-kit/prebuilt/apple-ios-arm64/ffmpeg/lib/pkgconfig",
+            # Try to find FFmpeg prebuilt libraries relative to source_root
+            probe_roots = [self.source_root, self.source_root.parent]
+            patterns = [
+                ["ffmpeg-kit", "prebuilt", "apple-ios-arm64", "ffmpeg", "lib", "pkgconfig"],
+                ["prebuilt", "apple-ios-arm64", "ffmpeg", "lib", "pkgconfig"],
             ]
-            found_paths = [str(p) for p in possible_paths if p.is_dir()]
+            found_paths: List[str] = []
+            for r in probe_roots:
+                for parts in patterns:
+                    candidate = r.joinpath(*parts)
+                    if candidate.is_dir():
+                        found_paths.append(str(candidate))
             if found_paths:
-                self.pkg_config_path_ios = ":".join(found_paths)
+                self.pkg_config_path_ios = ":".join(dict.fromkeys(found_paths))  # preserve order unique
                 print(f"  Using auto-detected iOS pkg-config path: {self.pkg_config_path_ios}")
             else:
-                print(f"  ⚠️  No iOS pkg-config paths auto-detected")
+                print("  ⚠️  No iOS pkg-config paths auto-detected")
 
         if not self.pkg_config_path_ios_sim:
-            possible_paths = [
-                "/Users/ai/Documents/ffmpeg-kit/prebuilt/apple-ios-arm64-simulator/ffmpeg/lib/pkgconfig"
+            probe_roots = [self.source_root, self.source_root.parent]
+            patterns = [
+                ["ffmpeg-kit", "prebuilt", "apple-ios-arm64-simulator", "ffmpeg", "lib", "pkgconfig"],
+                ["prebuilt", "apple-ios-arm64-simulator", "ffmpeg", "lib", "pkgconfig"],
             ]
-            found_paths = [str(p) for p in possible_paths if p.is_dir()]
+            found_paths: List[str] = []
+            for r in probe_roots:
+                for parts in patterns:
+                    candidate = r.joinpath(*parts)
+                    if candidate.is_dir():
+                        found_paths.append(str(candidate))
             if found_paths:
-                self.pkg_config_path_ios_sim = ":".join(found_paths)
+                self.pkg_config_path_ios_sim = ":".join(dict.fromkeys(found_paths))
                 print(f"  Using auto-detected iOS Simulator pkg-config path: {self.pkg_config_path_ios_sim}")
             else:
-                print(f"  ⚠️  No iOS Simulator pkg-config paths auto-detected")
+                print("  ⚠️  No iOS Simulator pkg-config paths auto-detected")
 
     def create_ios_cross_file(self, cross_file_path: str):
         """Create iOS cross-compilation file."""
@@ -379,8 +395,8 @@ pkg-config = '{self.pkg_config_path}'
         if pkg_path:
             meson_options.append(f'--pkg-config-path={pkg_path}')
 
-        # Setup meson
-        meson_setup(build_dir, meson_options)
+        # Setup meson with explicit source root (supports external invocation)
+        meson_setup(build_dir, meson_options, source_dir=self.source_root)
 
         # Compile
         print(f"Compiling {config_name}...")
@@ -443,10 +459,10 @@ pkg-config = '{self.pkg_config_path}'
             dylib = self.build_architecture(config_name, platform, arch, cross_file)
 
             # Create framework
-            modulemap_src = SCRIPT_DIR / 'src' / 'module.modulemap'
-            umbrella_src = SCRIPT_DIR / 'src' / 'FFmpegKit-umbrella.h'
+            modulemap_src = self.source_root / 'src' / 'module.modulemap'
+            umbrella_src = self.source_root / 'src' / 'FFmpegKit-umbrella.h'
             framework_dir = create_framework_from_dylib(dylib, platform, self.min_ios_version,
-                                                        modulemap_src, umbrella_src)
+                                                        modulemap_src, umbrella_src, self.source_root)
             framework_paths.append(framework_dir)
             print(f'  ✓ Framework prepared: {framework_dir}')
 
@@ -512,9 +528,11 @@ def generate_framework_info_plist(path: Path, min_ios: str, platform: str):
 
 def create_framework_from_dylib(dylib: Path, platform: str, min_ios: str,
                                 modulemap_src: Optional[Path] = None,
-                                umbrella_src: Optional[Path] = None) -> Path:
+                                umbrella_src: Optional[Path] = None,
+                                source_root: Optional[Path] = None) -> Path:
     """Wrap a dylib into an Apple-style framework for Swift consumption."""
-    temp_dir = SCRIPT_DIR / f"framework-temp-{dylib.parent.parent.name}-{platform}"
+    src_root = source_root if source_root else SCRIPT_DIR
+    temp_dir = src_root / f"framework-temp-{dylib.parent.parent.name}-{platform}"
     if temp_dir.exists():
         shutil.rmtree(temp_dir)
     framework_dir = temp_dir / 'FFmpegKit.framework'
@@ -530,7 +548,7 @@ def create_framework_from_dylib(dylib: Path, platform: str, min_ios: str,
     except Exception:
         print('Warning: install_name_tool failed to adjust id')
 
-    for header in SCRIPT_DIR.glob('src/*.h'):
+    for header in src_root.glob('src/*.h'):
         shutil.copy2(header, framework_dir / 'Headers' / header.name)
 
     if umbrella_src and umbrella_src.exists():
@@ -545,12 +563,36 @@ def create_framework_from_dylib(dylib: Path, platform: str, min_ios: str,
 # Meson build wrappers
 # ----------------------------------------------------------------------------
 
-def meson_setup(build_dir: Path, options: List[str]):
+def meson_setup(build_dir: Path, options: List[str], source_dir: Optional[Path] = None):
+    """Run meson setup with optional explicit source directory.
+
+    This allows invoking the script from a directory that does not contain the project's
+    meson.build. If source_dir is provided or inferred, meson will be executed with that
+    directory as the working directory.
+    """
+    build_dir = build_dir.absolute()
     if build_dir.exists():
         shutil.rmtree(build_dir)
+
+    run_cwd: Optional[Path] = None
+    # Explicit source directory provided
+    if source_dir:
+        source_dir = source_dir.resolve()
+        if not (source_dir / 'meson.build').is_file():
+            print(f"Error: Provided source_dir '{source_dir}' does not contain meson.build")
+            sys.exit(1)
+        run_cwd = source_dir
+    else:
+        # If current working dir lacks meson.build but script dir has it, use script dir
+        if not (Path.cwd() / 'meson.build').is_file() and (SCRIPT_DIR / 'meson.build').is_file():
+            run_cwd = SCRIPT_DIR
+
     cmd = ['meson', 'setup', str(build_dir)] + options
-    print('Running:', ' '.join(cmd))
-    subprocess.run(cmd, check=True)
+    if run_cwd:
+        print(f"Running (in {run_cwd}):", ' '.join(cmd))
+    else:
+        print('Running:', ' '.join(cmd))
+    subprocess.run(cmd, check=True, cwd=run_cwd)
 
 
 def meson_compile(build_dir: Path):
@@ -566,7 +608,7 @@ def meson_install(build_dir: Path):
 
 def build_single(arch: str, platform: str, build_dir: Path, install_prefix: Path, cross_file: Optional[Path],
                  ffmpeg_path: Optional[Path], enable_vt: bool, enable_bitcode: bool, min_ios: str, min_macos: str,
-                 pkg_config_path: str):
+                 pkg_config_path: str, source_root: Optional[Path] = None):
     meson_opts = [
         f'--prefix={install_prefix}',
         f'-Denable_videotoolbox={str(enable_vt).lower()}',
@@ -584,7 +626,7 @@ def build_single(arch: str, platform: str, build_dir: Path, install_prefix: Path
         meson_opts.append(f'--cross-file={cross_file}')
     if pkg_config_path:
         meson_opts.append(f'--pkg-config-path={pkg_config_path}')
-    meson_setup(build_dir, meson_opts)
+    meson_setup(build_dir, meson_opts, source_dir=source_root)
     meson_compile(build_dir)
     meson_install(build_dir)
 
@@ -622,6 +664,7 @@ def parse_args():
     p.add_argument('--pkg-config-ios-sim', help='Override pkg-config search path for iOS simulator slice')
     p.add_argument('--pkg-config-macos', help='Override pkg-config search path for macOS slice')
     p.add_argument('-x', '--xcframework', action='store_true', help='Build XCFramework (iOS + Simulator)')
+    p.add_argument('--source-root', help='Source root directory containing src/ (allows running script from outside project)')
     p.add_argument('--xcframework-output', default='build-xcframework')
     return p.parse_args()
 
@@ -631,7 +674,13 @@ def main():
 
     if args.xcframework:
         # Use new builder class for XCFramework builds
-        builder = FFmpegKitBuilder()
+        source_root = None
+        if args.source_root:
+            source_root = Path(args.source_root).expanduser().resolve()
+            if not (source_root / 'src').is_dir():
+                print(f"Error: --source-root '{source_root}' does not contain a 'src' directory")
+                sys.exit(1)
+        builder = FFmpegKitBuilder(source_root=source_root)
 
         # Configure builder from arguments
         builder.xcframework_output_dir = args.xcframework_output
@@ -682,8 +731,18 @@ def main():
     arch = args.arch
     platform = args.platform
     build_dir = Path(args.build_dir) if args.build_dir else Path(f'build-{platform}-{arch}')
+    # Determine source root for single build mode
+    if args.source_root:
+        source_root = Path(args.source_root).expanduser().resolve()
+        if not (source_root / 'src').is_dir():
+            print(f"Error: --source-root '{source_root}' does not contain a 'src' directory")
+            sys.exit(1)
+        base_root = source_root
+    else:
+        base_root = BASEDIR  # original behavior
+
     install_prefix = Path(args.install_prefix) if args.install_prefix else (
-        BASEDIR / 'prebuilt' / f'apple-{platform}-{arch}' / 'ffmpeg-kit'
+        base_root / 'prebuilt' / f'apple-{platform}-{arch}' / 'ffmpeg-kit'
     )
 
     cross_file = Path(args.cross_file) if args.cross_file else None
@@ -731,7 +790,8 @@ def main():
         enable_bitcode=args.enable_bitcode and not args.disable_bitcode,
         min_ios=args.min_ios_version,
         min_macos=args.min_macos_version,
-        pkg_config_path=pkg_cfg_path
+        pkg_config_path=pkg_cfg_path,
+        source_root=source_root if args.source_root else None
     )
 
     print('\nBuild completed successfully!')
