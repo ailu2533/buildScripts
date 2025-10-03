@@ -269,16 +269,17 @@ class XCFrameworkBuilder:
             self.pkg_config_path_ios = (
                 "/Users/ai/Documents/ffmpeg-kit/prebuilt/apple-ios-arm64/pkgconfig:"
                 "/Users/ai/Documents/ffmpeg-kit/prebuilt/apple-ios-arm64/ffmpeg/lib/pkgconfig:"
-                "/Users/ai/Documents/libplacebo/install-ios-arm64/lib/pkgconfig"
+                "/Users/ai/Documents/libplacebo/install-ios-arm64/lib/pkgconfig:"
+                "/Users/ai/Documents/libluajit-build/dist/libluajit/ios/thin/arm64/lib/pkgconfig"
             )
             print(f"  Using default iOS pkg-config path: {self.pkg_config_path_ios}")
 
         if not self.pkg_config_path_ios_sim:
             self.pkg_config_path_ios_sim = (
                 "/Users/ai/Documents/ffmpeg-kit/prebuilt/apple-ios-arm64-simulator/ffmpeg/lib/pkgconfig:"
-                "/Users/ai/Documents/ffmpeg-kit/prebuilt/apple-ios-arm64/ffmpeg/lib/pkgconfig:"
                 "/Users/ai/Documents/ffmpeg-kit/prebuilt/apple-ios-arm64-simulator/pkgconfig:"
-                "/Users/ai/Documents/libplacebo/install-ios-arm64-simulator/lib/pkgconfig"
+                "/Users/ai/Documents/libplacebo/install-ios-arm64-simulator/lib/pkgconfig:"
+                "/Users/ai/Documents/libluajit-build/dist/libluajit/isimulator/thin/x86_64/lib/pkgconfig"
             )
             print(f"  Using default iOS Simulator pkg-config path: {self.pkg_config_path_ios_sim}")
 
@@ -413,7 +414,8 @@ pkg-config = '{self.pkg_config_path}'
             "-Dgl=enabled",
             "-Dplain-gl=enabled",
             "-Dios-gl=disabled",
-            "-Diconv=enabled"
+            "-Diconv=enabled",
+            "-Dlua=enabled"
         ]
 
         # Setup meson
